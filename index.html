@@ -323,8 +323,8 @@ function render(){
       <div class="c ${x.rating?fgiCls(x.value):cls(idxChg(x))}">${x.rating?x.rating:pct(idxChg(x))}</div></div>`).join("")}</div>
 
   <div class="sec"><span class="no">03</span><h2>市場重點新聞摘要</h2><div class="rule"></div></div>
-  <div class="summary">${R.news_summary}
-    <div class="news">${R.news.map(n=>`<a href="${n.url}" target="_blank" rel="noopener">
+  <div class="summary">${R.news.length&&!R.news.some(n=>n.orig)?'<div style="color:var(--brass);margin-bottom:8px">⚠ 此日的摘要、新聞與個股分析由舊版 AI 產生，未經查證，可能有誤或連結失效，請勿引用。</div>':''}${R.news_summary}
+    <div class="news">${R.news.map(n=>`<a href="${n.url}" target="_blank" rel="noopener"${n.orig?` title="${n.time}　${n.orig}"`:''}>
       <span class="src">${n.source}</span><span>${n.title}</span></a>`).join("")}</div></div>
 
   <div class="sec"><span class="no">04</span><h2>樞紐分析 · ${LITE?'漲幅 / 成交額':'漲幅 / 市值增加 / 成交金額'}</h2><div class="rule"></div></div>
