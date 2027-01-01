@@ -156,6 +156,10 @@ _SCALE = {"千": 1e3, "萬": 1e4, "万": 1e4, "百萬": 1e6, "千萬": 1e7, "億
           "t": 1e12, "tn": 1e12, "trillion": 1e12}
 _NUM = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(百萬|千萬|十億|千|萬|万|億|兆|(?:thousand|million|billion|trillion|mn|bn|tn|k|m|b|t)(?![a-z]))?", re.I)
 _WORDS = {w: str(i) for i, w in enumerate("one two three four five six seven eight nine ten eleven twelve".split(), 1)}
+_WORDS.update({m: str(i // 2 + 1) for i, m in enumerate(        # 月份：Dec. 31 → 12月31日
+    "jan january feb february mar march apr april may may jun june jul july aug august sep september "
+    "oct october nov november dec december".split())})
+_WORDS["sept"] = "9"
 _WORDS.update({"first": "1", "second": "2", "third": "3", "fourth": "4", "double": "2", "doubled": "2", "triple": "3", "half": "50"})
 
 
