@@ -2,15 +2,25 @@ name: build-market-brief
 
 on:
   schedule:
-    # 智慧排程：GitHub 免費排程常延遲 1–3 小時（整點尤其嚴重），所以一天排多個「避開整點」的時段，
-    # 每次都跑 build_data_us.py --auto：今日報告尚未產生 → 完整 build（含 Gemini、日股）；
-    # 已產生 → 只刷新美股盤後（不耗 Gemini 配額）。哪個時段先搶到就先出報告。
-    - cron: "53 21 * * 1-5"   # 台北 05:53（美東 17:53 EDT / 16:53 EST）
-    - cron: "31 22 * * 1-5"   # 台北 06:31
-    - cron: "13 23 * * 1-5"   # 台北 07:13
-    - cron: "49 23 * * 1-5"   # 台北 07:49
-    - cron: "27 0 * * 2-6"    # 台北 08:27（夏令時美股盤後已結束 → 完整盤後）
-    - cron: "9 1 * * 2-6"     # 台北 09:09（保險）
+    # 智慧排程：GitHub 免費排程延遲 0–6 小時不等，所以從美東 10:05（台北 23:05）起每 40 分鐘一個時段到台北 09:05，
+    # 全部跑 build_data_us.py --auto：美股盤中 → 不動作；今日報告尚未產生 → 完整 build；已產生 → 只刷新盤後。
+    # 不論延遲多久，收盤後第一個抵達的時段就會產出晨報。
+    - cron: "5 15 * * 1-5"   # 台北 23:05
+    - cron: "45 15 * * 1-5"   # 台北 23:45
+    - cron: "25 16 * * 1-5"   # 台北 00:25
+    - cron: "5 17 * * 1-5"   # 台北 01:05
+    - cron: "45 17 * * 1-5"   # 台北 01:45
+    - cron: "25 18 * * 1-5"   # 台北 02:25
+    - cron: "5 19 * * 1-5"   # 台北 03:05
+    - cron: "45 19 * * 1-5"   # 台北 03:45
+    - cron: "25 20 * * 1-5"   # 台北 04:25
+    - cron: "5 21 * * 1-5"   # 台北 05:05
+    - cron: "45 21 * * 1-5"   # 台北 05:45
+    - cron: "25 22 * * 1-5"   # 台北 06:25
+    - cron: "5 23 * * 1-5"   # 台北 07:05
+    - cron: "45 23 * * 1-5"   # 台北 07:45
+    - cron: "25 0 * * 2-6"   # 台北 08:25
+    - cron: "5 1 * * 2-6"   # 台北 09:05
   workflow_dispatch:
     inputs:
       market:
@@ -28,11 +38,14 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45          # 正常約 10–15 分鐘；來源卡住時不再拖數小時
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+        with:
+          ref: main                # 排隊的工作也要拿最新版（預設是觸發當下的舊版 → 重做報告、推送被拒）
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -50,6 +63,10 @@ jobs:
           print("us_done=" + ("true" if has("data.json") else "false"))
           print("jp_done=" + ("true" if has("data_jp.json") else "false"))
           print("today=" + today)
+          from zoneinfo import ZoneInfo
+          e = dt.datetime.now(ZoneInfo("America/New_York"))
+          m = e.hour * 60 + e.minute
+          print("us_closed=" + ("true" if e.weekday() >= 5 or m >= 980 or m < 570 else "false"))
           EOF
           cat "$GITHUB_OUTPUT"
 
@@ -63,7 +80,7 @@ jobs:
 
       # 排程 / auto：JP 只在今日尚未產生時 build 一次
       - name: Build data_jp.json (JP, auto)
-        if: ${{ (github.event_name == 'schedule' || github.event.inputs.market == 'auto') && steps.chk.outputs.jp_done != 'true' }}
+        if: ${{ (github.event_name == 'schedule' || github.event.inputs.market == 'auto') && steps.chk.outputs.jp_done != 'true' && steps.chk.outputs.us_closed == 'true' }}
         continue-on-error: true
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -94,5 +111,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data.json data_jp.json 2>/dev/null || true
-          git diff --cached --quiet || git commit -m "data: $(date -u +%F) update"
-          git push
+          if git diff --cached --quiet; then echo "資料無變動"; exit 0; fi
+          git commit -m "data: $(date -u +%F) update"
+          for i in 1 2 3; do       # 期間若有別的提交，先接上再推
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main || git rebase --abort || true
+            sleep 5
+          done
+          exit 1

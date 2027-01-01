@@ -5,7 +5,7 @@
 
 資料來源（皆免金鑰）：
   - 全市場報價＋市值：TradingView scanner（2026-10-21 起；Nasdaq screener 在台北早上仍是前一日 EOD，只借用其族群分類）。
-  - 60 日 K 線（個股與指數）：Stooq（stooq.com，對雲端 IP 友善）。
+  - 60 日 K 線（個股與指數）：Yahoo 圖表 API（2026-12-18 起 Nasdaq 對 Actions 無回應，改為後備）。
   - 盤後（after-hours）：TradingView scanner（全市場異常波動＋報告標的盤後價；盤後收盤後數值保留）、
     後備 Nasdaq extended-trading（逐檔）。--ah-only 參數＝只刷新盤後（台北 08:10 排程用）。
 新聞：news_feed.py 抓真實報導；Gemini 只挑選／翻譯／摘要（需 GEMINI_API_KEY，選填）。
@@ -36,7 +36,25 @@ HIST_SRC = {"DJI": ("etf_proxy", "DIA"), "GSPC": ("etf_proxy", "SPY"),
             "VIX": ("cboe", "VIX")}
 
 
+_NAS_FAIL = 0                               # api.nasdaq.com 連續失敗次數
+
+
 def _http(url, headers=None, timeout=40, tries=3):
+    """HTTP GET。api.nasdaq.com 自 2026-12-18 起對 Actions 機房 IP 常不回應（每檔逾時重試→整個 build 拖到 3.5 小時），
+    故對它縮短逾時、只試一次，連續失敗 2 次後本次執行不再嘗試。"""
+    global _NAS_FAIL
+    if "api.nasdaq.com" in url:
+        if _NAS_FAIL >= 2:
+            raise OSError("api.nasdaq.com 無回應，本次執行略過")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*", **(headers or {})})
+            with urllib.request.urlopen(req, timeout=min(timeout, 15)) as r:
+                raw = r.read()
+            _NAS_FAIL = 0
+            return raw
+        except Exception:
+            _NAS_FAIL += 1
+            raise
     h = {"User-Agent": UA, "Accept": "*/*"}
     if headers: h.update(headers)
     last = None
@@ -157,11 +175,58 @@ def _nasdaq_hist(symbol, assetclass):
     return oh, dates
 
 
+CHART = "https://query1.finance.yahoo.com/v8/finance/chart/"    # Yahoo 圖表 API（日股版同源，不擋 Actions）
+
+
+def yahoo_hist(sym):
+    """Yahoo 日 K → (ohlcv, dates)，最多 60 根、由舊到新；日期採交易所當地時間。失敗回 ([], [])。"""
+    try:
+        j = json.loads(_http(CHART + urllib.parse.quote(sym) + "?range=4mo&interval=1d", timeout=15, tries=2))
+        res = j["chart"]["result"][0]
+        off = (res.get("meta") or {}).get("gmtoffset") or 0
+        q = res["indicators"]["quote"][0]
+        oh, dates = [], []
+        for t, o, h, l, c, v in zip(res["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"]):
+            if c is None:
+                continue
+            o, h, l = o or c, h or c, l or c
+            d = dt.datetime.fromtimestamp(t + off, dt.timezone.utc).date().isoformat()
+            bar = [round(o, 2), round(h, 2), round(l, 2), round(c, 2), int(v or 0)]
+            if dates and dates[-1] == d:                     # 同一天兩筆（盤中即時列）→ 取後者
+                oh[-1] = bar
+            else:
+                oh.append(bar); dates.append(d)
+        return oh[-60:], dates[-60:]
+    except Exception:
+        return [], []
+
+
 def history_60d(symbol):
+    """個股 60 日 K：主 Yahoo（BRK.B → BRK-B）、後備 Nasdaq historical。"""
+    oh, dates = yahoo_hist(re.sub(r"[./]", "-", symbol))
+    if oh:
+        return oh, dates
     try:
         return _nasdaq_hist(symbol, "stocks")
     except Exception:
         return [], []
+
+
+def with_today(oh, dates, price, pct, mdate):
+    """讓 K 線末根＝報告日收盤：歷史還沒有當日 → 補一根；已有當日 → 收盤對齊現價。"""
+    if not (oh and price):
+        return oh
+    oh = [b[:] for b in oh]
+    has_day = bool(dates and mdate and dates[-1] >= mdate)
+    if not has_day and not mdate:
+        has_day = abs(price - oh[-1][3]) / oh[-1][3] <= 0.003
+    if has_day:
+        b = oh[-1]
+        b[3] = round(price, 2); b[1] = max(b[1], b[3]); b[2] = min(b[2], b[3])
+    else:
+        prevc = price / (1 + pct / 100) if pct not in (None, -100) else oh[-1][3]
+        oh.append([round(prevc, 2), round(max(prevc, price), 2), round(min(prevc, price), 2), round(price, 2), 0])
+    return oh[-60:]
 
 
 # ---------- 樞紐 ----------
@@ -238,7 +303,10 @@ def main():
         v, c = q.get("v"), q.get("c")
         qdate, qprev = q.get("date"), q.get("prev")
         src, sym = HIST_SRC[key]                            # 各指數 K 線來源
-        if src == "nasdaq_index":
+        oh, dates = yahoo_hist("^" + key)                  # ^DJI ^GSPC ^IXIC ^SOX ^VIX（真實點位）
+        if oh:
+            src = "yahoo"
+        elif src == "nasdaq_index":
             oh, dates = history_index(sym)
         elif src == "cboe":
             oh, dates = cboe_history(sym)
@@ -257,9 +325,13 @@ def main():
             pc = qprev if qprev else oh[-1][3]
             oh = oh + [[round(pc, 2), round(max(pc, v), 2), round(min(pc, v), 2), round(v, 2), 0]]
             dates = dates + [qdate]
+        if oh and not lagging and v is not None and qdate and dates[-1] == qdate:
+            oh = with_today(oh, dates, v, c, qdate)        # 已有當日 → 收盤對齊 CNBC 報價
+        if not oh:
+            print(f"⚠️ 指數 {key} K 線所有來源皆失敗，沿用前次（前端改用報價漲跌幅）")
         if oh:
             oh, dates = oh[-60:], dates[-60:]
-            bundle["indices_history"][key] = {"name": nm, "ohlcv": oh}
+            bundle["indices_history"][key] = {"name": nm, "ohlcv": oh, "dates": dates}
             if not axis_set:                               # 每次都用第一個指數的日期更新 axis（修掉 axis 永不更新）
                 bundle["axis"] = dates; axis_set = True
             if v is None and len(oh) >= 2:                 # 無 CNBC 值時用歷史末值
@@ -289,13 +361,9 @@ def main():
         r["analysis"] = ai["analysis"].get(r["sym"], "")
 
     for r in {x["sym"]: x for x in gainers + mcap_up + turnover + losers + mcap_dn}.values():
-        oh, _ = history_60d(r["sym"])
+        oh, _dts = history_60d(r["sym"])
         if oh:
-            p, pct = r.get("price"), r.get("chg")
-            # 個股歷史 K 線同樣落後一天：若 screener 現價與 K 線末收明顯不同（新一交易日），補當日一根
-            if p and oh[-1][3] and abs(p - oh[-1][3]) / oh[-1][3] > 0.003:
-                prevc = p / (1 + pct / 100) if (pct not in (None, -100)) else oh[-1][3]
-                oh = (oh + [[round(prevc, 2), round(max(prevc, p), 2), round(min(prevc, p), 2), round(p, 2), 0]])[-60:]
+            oh = with_today(oh, _dts, r.get("price"), r.get("chg"), market_date)
             bundle["symbols"][r["sym"]] = {"name": r["name"], "sector": r["sector"], "ohlcv": oh,
                                            "price": r.get("price"), "chg": r.get("chg"),
                                            "asof": market_date or us_session}
@@ -526,10 +594,8 @@ def attach_ah_symbols(bundle, block, mdate, sector_map=None):
             r["sector"] = sector_map[sym]
         s = bundle["symbols"].get(sym)
         if not s or s.get("asof") != mdate:                 # 非當日資料 → 重抓並補當日一根
-            oh, _ = history_60d(sym); fetched += 1; time.sleep(0.2)
-            if oh and close and oh[-1][3] and abs(close - oh[-1][3]) / oh[-1][3] > 0.003:
-                prevc = close / (1 + chg / 100) if chg not in (None, -100) else oh[-1][3]
-                oh = (oh + [[round(prevc, 2), round(max(prevc, close), 2), round(min(prevc, close), 2), round(close, 2), 0]])[-60:]
+            oh, _dts = history_60d(sym); fetched += 1; time.sleep(0.2)
+            oh = with_today(oh, _dts, close, chg, mdate)
             if oh:
                 s = bundle["symbols"][sym] = {"name": r.get("name") or sym, "sector": r.get("sector") or "其他",
                                               "ohlcv": oh, "price": close, "chg": chg, "asof": mdate}
@@ -686,13 +752,27 @@ def has_today_report():
         return False
 
 
+def us_market_closed():
+    """美東現在是否不在當日盤中（16:20 後、隔日 09:30 前、週末）。cron 刻意提前排，準時落在盤中的時段不動作。
+    午夜後到開盤前也算已收盤：GitHub 延遲超過美東午夜才啟動時仍要能補出晨報。"""
+    try:
+        from zoneinfo import ZoneInfo
+        e = dt.datetime.now(ZoneInfo("America/New_York"))
+        m = e.hour * 60 + e.minute
+        return e.weekday() >= 5 or m >= 16 * 60 + 20 or m < 9 * 60 + 30
+    except Exception:
+        return True                                         # 無時區資料時不擋
+
+
 if __name__ == "__main__":
-    # --auto：智慧排程用。GitHub 免費排程常延遲 1–3 小時，故一天排多個時段都跑 --auto：
-    #   今日報告尚未產生 → 完整 build（含 Gemini）；已有 → 只刷新盤後（不耗 Gemini 配額）。
+    # --auto：智慧排程用。GitHub 免費排程延遲 0–6 小時不等，故 cron 從美東 10:05 起每 40 分鐘排一個時段，
+    #   全部跑 --auto：美股盤中 → 不動作；今日報告尚未產生 → 完整 build（含 Gemini）；已有 → 只刷新盤後。
     if "--ah-only" in sys.argv:
         ah_update()
     elif "--auto" in sys.argv:
-        if has_today_report():
+        if not us_market_closed():
+            print("美股盤中（排程提前排、本次準時到達）→ 本時段不動作。")
+        elif has_today_report():
             print("今日報告已存在 → 只刷新盤後。"); ah_update()
         else:
             print("今日報告尚未產生 → 完整 build。"); main()

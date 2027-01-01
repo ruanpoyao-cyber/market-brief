@@ -293,8 +293,13 @@ function render(){
   const R=DATA.reports[CUR];
   const streaks=(DATA.streak3[CUR]||DATA.streak3[DATA.dates[0]]||[]);
   // 卡片漲跌幅一律以 K 線（歷史收盤）計算，確保與 hover K 線一致（CNBC 的 change_pct 偶爾回 0）
-  const idxChg=x=>{const s=DATA.indices_history[x.key];
-    if(s&&s.ohlcv&&s.ohlcv.length>=2){const a=s.ohlcv[s.ohlcv.length-1],p=s.ohlcv[s.ohlcv.length-2];return (a[3]/p[3]-1)*100;}
+  // 卡片漲跌幅：K 線中找得到「該報告日的收盤」才用 K 線算；找不到（K 線過舊、回看舊日期）一律用報告當時的報價漲跌幅
+  const idxChg=x=>{const s=DATA.indices_history[x.key],o=s&&s.ohlcv;
+    if(o&&o.length>=2){
+      const near=i=>i>0&&Math.abs(o[i][3]/x.value-1)<0.0005;
+      let i=s.dates&&R.market_date?s.dates.indexOf(R.market_date):(CUR===DATA.dates[0]?o.length-1:-1);
+      if(near(i)) return (o[i][3]/o[i-1][3]-1)*100;
+    }
     return x.chg;};
   const cfg=MKT_CFG[MKT]||MKT_CFG.US;
   const LITE=!!R.lite; RLITE=LITE; RNAMECOL=(MKT==='JP');
