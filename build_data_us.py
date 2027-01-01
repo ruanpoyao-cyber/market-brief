@@ -334,6 +334,8 @@ def main():
             bundle["indices_history"][key] = {"name": nm, "ohlcv": oh, "dates": dates}
             if not axis_set:                               # 每次都用第一個指數的日期更新 axis（修掉 axis 永不更新）
                 bundle["axis"] = dates; axis_set = True
+            if src == "yahoo" and v is not None and len(oh) >= 2 and abs(oh[-1][3] / v - 1) < 0.0005:
+                c = round((oh[-1][3] / oh[-2][3] - 1) * 100, 2)   # CNBC 漲跌幅在休市日會變 0 → 以真實 K 線為準
             if v is None and len(oh) >= 2:                 # 無 CNBC 值時用歷史末值
                 cc, pp = oh[-1][3], oh[-2][3]
                 v, c = round(cc, 2), round((cc / pp - 1) * 100, 2)
